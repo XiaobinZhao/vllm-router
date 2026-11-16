@@ -152,6 +152,10 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             }
         )
 
+    @app.get("/load")
+    async def server_load():
+        return JSONResponse({"server_load": _inflight})
+
     @app.get("/get_load")
     async def get_load():
         return JSONResponse({"load": _inflight})

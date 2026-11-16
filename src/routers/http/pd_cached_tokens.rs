@@ -28,20 +28,41 @@ pub(super) fn prefill_cached_tokens(prefill: Option<&Value>) -> Option<u64> {
     // legacy spelling cannot hide a valid Responses spelling. Keep support for
     // details-only snapshots; an explicit input count must be valid and bound
     // the cache count. Zero remains a valid cache count.
-    [
+    //
+    // When the Prefill response carries a usage block but no cached-token
+    // detail at all, the Prefill number is authoritative and means zero cache
+    // hits. Returning `Some(0)` prevents the Decode-side value (which counts
+    // KV received via transfer) from leaking to the client. Invalid values are
+    // still treated as unusable (`None`), matching the validation above.
+    let mut saw_details = false;
+    let mut saw_cached_field = false;
+    for (details_key, input_key) in [
         ("prompt_tokens_details", "prompt_tokens"),
         ("input_tokens_details", "input_tokens"),
-    ]
-    .iter()
-    .find_map(|(details_key, input_key)| {
-        let cached = usage.get(*details_key)?.get("cached_tokens")?.as_u64()?;
-        if let Some(input) = usage.get(*input_key) {
+    ] {
+        let Some(details) = usage.get(details_key).and_then(Value::as_object) else {
+            continue;
+        };
+        saw_details = true;
+        let Some(cached) = details.get("cached_tokens") else {
+            continue;
+        };
+        saw_cached_field = true;
+        let Some(cached) = cached.as_u64() else {
+            continue;
+        };
+        if let Some(input) = usage.get(input_key) {
             if cached > input.as_u64()? {
-                return None;
+                continue;
             }
         }
-        Some(cached)
-    })
+        return Some(cached);
+    }
+    if saw_details && !saw_cached_field {
+        Some(0)
+    } else {
+        None
+    }
 }
 
 /// Change only the cached-token detail. A missing Prefill value removes a
@@ -518,6 +539,15 @@ mod tests {
             )),
             Some(0)
         );
+        // A usage block without a cached-token detail is authoritative zero:
+        // the Decode value must not leak through.
+        for value in [
+            json!({"usage": {}}),
+            json!({"usage": {"prompt_tokens_details": {}}}),
+            json!({"response": {"usage": {"input_tokens": 10}}}),
+        ] {
+            assert_eq!(prefill_cached_tokens(Some(&value)), Some(0), "{value}");
+        }
         for value in [
             json!({}),
             json!({"usage": {"prompt_tokens_details": {"cached_tokens": -1}}}),

@@ -921,6 +921,8 @@ pub fn build_app_with_wasm_middleware(
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
         .route("/readiness", get(readiness))
+        .route("/livez", get(liveness))
+        .route("/readyz", get(readiness))
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/v1/models", get(v1_models))

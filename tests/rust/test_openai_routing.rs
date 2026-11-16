@@ -454,10 +454,10 @@ async fn test_openai_router_chat_with_reasoning_fields() {
     // Verify the fields are correctly deserialized
     assert_eq!(chat_request.echo, Some(true));
     assert!(!chat_request.include_reasoning);
-    assert!(matches!(
-        chat_request.reasoning_effort,
-        Some(vllm_router_rs::protocols::spec::ReasoningEffort::Low)
-    ));
+    assert_eq!(
+        chat_request.other.get("reasoning_effort"),
+        Some(&json!("low"))
+    );
 
     // Route the request to mock server
     let response = router.route_chat(None, &chat_request, None).await;

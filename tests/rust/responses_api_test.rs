@@ -3,8 +3,8 @@
 // Integration test for Responses API
 
 use vllm_router_rs::protocols::spec::{
-    GenerationRequest, ReasoningEffort, ResponseInput, ResponseReasoningParam, ResponseStatus,
-    ResponseTool, ResponseToolType, ResponsesRequest, ResponsesResponse, ServiceTier, ToolChoice,
+    GenerationRequest, ResponseInput, ResponseReasoningParam, ResponseStatus, ResponseTool,
+    ResponseToolType, ResponsesRequest, ResponsesResponse, ServiceTier, ToolChoice,
     ToolChoiceValue, Truncation, UsageInfo,
 };
 
@@ -22,7 +22,8 @@ fn test_responses_request_creation() {
         parallel_tool_calls: true,
         previous_response_id: None,
         reasoning: Some(ResponseReasoningParam {
-            effort: Some(ReasoningEffort::Medium),
+            effort: Some(serde_json::json!("medium")),
+            other: Default::default(),
         }),
         service_tier: ServiceTier::Auto,
         store: true,
@@ -149,16 +150,24 @@ fn test_usage_conversion() {
 }
 
 #[test]
-fn test_reasoning_param_default() {
+fn test_reasoning_param_passthrough() {
     let param = ResponseReasoningParam {
-        effort: Some(ReasoningEffort::Medium),
+        effort: Some(serde_json::json!("medium")),
+        other: Default::default(),
     };
 
-    // Test JSON serialization/deserialization preserves default
     let json = serde_json::to_string(&param).unwrap();
     let parsed: ResponseReasoningParam = serde_json::from_str(&json).unwrap();
 
-    assert!(matches!(parsed.effort, Some(ReasoningEffort::Medium)));
+    assert_eq!(parsed.effort, Some(serde_json::json!("medium")));
+
+    // No effort field must be serialized when it is absent.
+    let empty = ResponseReasoningParam {
+        effort: None,
+        other: Default::default(),
+    };
+    let json = serde_json::to_string(&empty).unwrap();
+    assert_eq!(json, "{}");
 }
 
 #[test]
@@ -175,7 +184,8 @@ fn test_json_serialization() {
         parallel_tool_calls: false,
         previous_response_id: None,
         reasoning: Some(ResponseReasoningParam {
-            effort: Some(ReasoningEffort::High),
+            effort: Some(serde_json::json!("high")),
+            other: Default::default(),
         }),
         service_tier: ServiceTier::Priority,
         store: false,

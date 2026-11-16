@@ -26,6 +26,7 @@ use axum::{
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -39,6 +40,7 @@ pub(super) fn select_pd_pair(
     prefill_policy: &dyn LoadBalancingPolicy,
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
+    decode_rr: &AtomicUsize,
 ) -> Option<PdSelection> {
     // Admission must not switch an endpoint between aggregate and per-rank
     // accounting while requests are live. Index existing granularities once
@@ -95,6 +97,7 @@ pub(super) fn select_pd_pair(
         &prefill_indices,
         prefill_policy,
         context,
+        decode_rr,
     )?;
     let decode = select_stage(
         loads,
@@ -104,6 +107,7 @@ pub(super) fn select_pd_pair(
         &decode_indices,
         decode_policy,
         context,
+        decode_rr,
     )?;
 
     Some(PdSelection { prefill, decode })
@@ -117,6 +121,7 @@ fn select_stage(
     indices: &[usize],
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
+    decode_rr: &AtomicUsize,
 ) -> Option<StageDecision> {
     let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
@@ -243,6 +248,14 @@ fn select_stage(
             .min_by_key(|(_, worker)| worker.load())
             .map(|(index, _)| index)?;
         (picked, None, None)
+    } else if stage == Stage::Decode && policy.name() == "cache_aware" {
+        // Decode must not apply cache_aware prefix affinity: it is
+        // role-agnostic, so shared-prefix traffic would collapse onto one
+        // decode engine regardless of load. vLLM transfers KV per request,
+        // so decode affinity gains nothing. Use least-load with a rotating
+        // tie-break instead.
+        let picked = select_decode_least_loaded(&projected, decode_rr)?;
+        (picked, None, None)
     } else if let Some(cache) = policy
         .as_any()
         .downcast_ref::<crate::policies::CacheAwarePolicy>()
@@ -333,6 +346,26 @@ fn select_stage(
     })
 }
 
+/// Pick the least-loaded eligible worker, rotating among equal-load
+/// candidates so sequential traffic does not pin to the first registration.
+fn select_decode_least_loaded(
+    workers: &[Arc<dyn Worker>],
+    decode_rr: &AtomicUsize,
+) -> Option<usize> {
+    let min_load = workers.iter().map(|worker| worker.load()).min()?;
+    let candidates: Vec<usize> = workers
+        .iter()
+        .enumerate()
+        .filter(|(_, worker)| worker.load() == min_load)
+        .map(|(index, _)| index)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let pick = decode_rr.fetch_add(1, Ordering::Relaxed) % candidates.len();
+    Some(candidates[pick])
+}
+
 /// Selection-only view: load is an immutable sample from the admission lock.
 /// Worker identity, availability, metadata and policy inputs are preserved.
 #[derive(Debug)]
@@ -411,6 +444,10 @@ pub struct PdRouterBase {
     pub circuit_breaker_config: CircuitBreakerConfig,
     // Fallback DP size for servers that report no engine metrics
     pub dp_size: usize,
+    // Rotating counter for decode least-load tie-breaking among equally
+    // loaded workers. Plain positional min_by_key would pin sequential
+    // traffic to the first registered decode pod.
+    pub decode_rr: AtomicUsize,
 }
 
 /// Build the workers backing one server URL, one per engine the server fronts.
@@ -581,6 +618,7 @@ impl PdRouterBase {
                 prefill_policy.as_ref(),
                 decode_policy.as_ref(),
                 context,
+                &self.decode_rr,
             )
         });
         if let Some((selection, attempt)) = &admitted {
@@ -743,24 +781,32 @@ impl PdRouterBase {
         }
     }
 
-    // Helper for proxying requests to the first prefill worker
+    // Helper for proxying requests to the first HEALTHY prefill worker.
+    // Selecting `workers.first()` unfiltered sent every server-proxy request
+    // (e.g. /v1/models) to the oldest registered worker; when the registry
+    // held stale entries that resolved to a deleted Pod IP, they failed.
     async fn proxy_to_first_prefill_worker(
         &self,
         endpoint: &str,
         headers: Option<Vec<(String, String)>>,
     ) -> Response {
-        let workers = self.worker_registry.get_prefill_workers();
-        let first_worker_url = workers.first().map(|w| w.url().to_string());
-
-        if let Some(worker_url) = first_worker_url {
-            self.proxy_to_worker(worker_url, endpoint, headers).await
-        } else {
-            (
+        match self.first_healthy_prefill_url() {
+            Some(worker_url) => self.proxy_to_worker(worker_url, endpoint, headers).await,
+            None => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "No prefill servers available".to_string(),
+                "No healthy prefill servers available".to_string(),
             )
-                .into_response()
+                .into_response(),
         }
+    }
+
+    /// First healthy prefill worker URL (DP-aware URLs preserved).
+    fn first_healthy_prefill_url(&self) -> Option<String> {
+        self.worker_registry
+            .get_prefill_workers()
+            .iter()
+            .find(|worker| worker.is_healthy())
+            .map(|worker| worker.url().to_string())
     }
 
     // Generic helper for proxying to a specific worker
@@ -884,6 +930,42 @@ impl PdRouterBase {
                 cache_aware.init_workers(&model_workers);
             }
         }
+
+        // Workers added at runtime (K8s service discovery) must also be synced
+        // into the dedicated PD prefill/decode policies. Those policies start
+        // empty in discovery mode, so without this cache_aware silently
+        // degrades to load-only selection.
+        let pd_policy = match worker_arc.worker_type() {
+            WorkerType::Prefill { .. } => self.policy_registry.get_prefill_policy(),
+            WorkerType::Decode => self.policy_registry.get_decode_policy(),
+            WorkerType::Regular => return,
+        };
+        if pd_policy.name() == "cache_aware" {
+            if let Some(cache_aware) = pd_policy
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            {
+                cache_aware.add_worker(worker_arc.as_ref());
+            }
+        }
+    }
+
+    /// Remove a worker URL from the PD prefill/decode policies' cache-aware
+    /// trees. Prefill workers only exist in the prefill policy's trees and
+    /// decode workers only in the decode policy's; `remove_worker_by_url` is
+    /// a no-op for unknown tenants, so updating both is safe.
+    fn remove_worker_from_pd_policies(&self, url: &str) {
+        for policy in [
+            self.policy_registry.get_prefill_policy(),
+            self.policy_registry.get_decode_policy(),
+        ] {
+            if let Some(cache_aware) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            {
+                cache_aware.remove_worker_by_url(url);
+            }
+        }
     }
 
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
@@ -916,6 +998,7 @@ impl PdRouterBase {
                     }
                 }
             }
+            self.remove_worker_from_pd_policies(url);
         }
 
         if removed.is_some() {
@@ -962,6 +1045,7 @@ impl PdRouterBase {
                     }
                 }
             }
+            self.remove_worker_from_pd_policies(url);
         }
 
         if removed.is_some() {
@@ -1003,6 +1087,7 @@ impl PdRouterBase {
                             }
                         }
                     }
+                    self.remove_worker_from_pd_policies(w.url());
                     removed_count += 1;
                 }
             }
@@ -1104,7 +1189,7 @@ impl PdRouterBase {
 
         let load_monitor_handle =
             if prefill_policy.name() == "power_of_two" || decode_policy.name() == "power_of_two" {
-                // grpc:// workers serve no HTTP /get_load. A failed probe would
+                // grpc:// workers serve no HTTP /load. A failed probe would
                 // cache load 0 and hide their local in-flight count.
                 let monitor_urls: Vec<String> = all_urls
                     .iter()
@@ -1163,6 +1248,7 @@ impl PdRouterBase {
             api_key: ctx.router_config.api_key.clone(),
             circuit_breaker_config: core_cb_config,
             dp_size: fallback_dp_size,
+            decode_rr: AtomicUsize::new(0),
         })
     }
 
@@ -1215,37 +1301,42 @@ impl PdRouterBase {
 
 // Helper functions
 
-async fn get_worker_load(client: &Client, worker_url: &str) -> Option<isize> {
-    match client.get(format!("{}/get_load", worker_url)).send().await {
-        Ok(res) if res.status().is_success() => match res.bytes().await {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(data) => data
-                    .get("load")
-                    .and_then(|v| v.as_i64())
-                    .map(|v| v as isize),
+/// Probe the worker load endpoint, preferring vLLM's current API
+/// (`GET /load` -> `server_load`) and falling back to the legacy
+/// (`GET /get_load` -> `load`) for older workers.
+pub(super) async fn get_worker_load(client: &Client, worker_url: &str) -> Option<isize> {
+    for (path, field) in [("/load", "server_load"), ("/get_load", "load")] {
+        match client.get(format!("{}{}", worker_url, path)).send().await {
+            Ok(res) if res.status().is_success() => match res.bytes().await {
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(data) => {
+                        if let Some(load) = data.get(field).and_then(|v| v.as_i64()) {
+                            return Some(load as isize);
+                        }
+                    }
+                    Err(e) => {
+                        debug!("Failed to parse load response from {}: {}", worker_url, e);
+                    }
+                },
                 Err(e) => {
-                    debug!("Failed to parse load response from {}: {}", worker_url, e);
-                    None
+                    debug!("Failed to read load response from {}: {}", worker_url, e);
                 }
             },
-            Err(e) => {
-                debug!("Failed to read load response from {}: {}", worker_url, e);
-                None
+            Ok(res) => {
+                debug!(
+                    "Worker {} returned non-success status for {}: {}",
+                    worker_url,
+                    path,
+                    res.status()
+                );
             }
-        },
-        Ok(res) => {
-            debug!(
-                "Worker {} returned non-success status: {}",
-                worker_url,
-                res.status()
-            );
-            None
-        }
-        Err(e) => {
-            debug!("Failed to get load from {}: {}", worker_url, e);
-            None
+            Err(e) => {
+                debug!("Failed to get load from {}: {}", worker_url, e);
+                return None;
+            }
         }
     }
+    None
 }
 
 impl PdRouterBase {
@@ -1690,6 +1781,7 @@ mod tests {
             api_key: None,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size: 1,
+            decode_rr: AtomicUsize::new(0),
         }
     }
 
@@ -1711,6 +1803,7 @@ mod tests {
             api_key: None,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size,
+            decode_rr: AtomicUsize::new(0),
         }
     }
 
@@ -1718,6 +1811,80 @@ mod tests {
         let worker = BasicWorker::new(url, worker_type);
         worker.set_healthy(healthy);
         Box::new(worker)
+    }
+
+    #[test]
+    fn test_decode_least_loaded_prefers_lower_load() {
+        let busy: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://busy".to_string(),
+            WorkerType::Decode,
+        ));
+        let idle: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://idle".to_string(),
+            WorkerType::Decode,
+        ));
+        busy.increment_load();
+        let workers = vec![busy, idle];
+        let rr = AtomicUsize::new(0);
+        assert_eq!(select_decode_least_loaded(&workers, &rr), Some(1));
+    }
+
+    #[test]
+    fn test_decode_least_loaded_rotates_equal_ties() {
+        let a: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://a".to_string(), WorkerType::Decode));
+        let b: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://b".to_string(), WorkerType::Decode));
+        let workers = vec![a, b];
+        let rr = AtomicUsize::new(0);
+
+        let first = select_decode_least_loaded(&workers, &rr).unwrap();
+        let second = select_decode_least_loaded(&workers, &rr).unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn test_first_healthy_prefill_url_skips_unhealthy() {
+        let router = create_test_pd_router();
+
+        let unhealthy = create_test_worker(
+            "http://10.0.0.1:8000".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            false,
+        );
+        let healthy = create_test_worker(
+            "http://10.0.0.2:8000".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            true,
+        );
+
+        router.worker_registry.register(Arc::from(unhealthy));
+        router.worker_registry.register(Arc::from(healthy));
+
+        assert_eq!(
+            router.first_healthy_prefill_url(),
+            Some("http://10.0.0.2:8000".to_string())
+        );
+    }
+
+    #[test]
+    fn test_first_healthy_prefill_url_none_when_all_unhealthy() {
+        let router = create_test_pd_router();
+
+        let worker = create_test_worker(
+            "http://10.0.0.1:8000".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            false,
+        );
+        router.worker_registry.register(Arc::from(worker));
+
+        assert_eq!(router.first_healthy_prefill_url(), None);
     }
 
     // ============= Worker Management Tests =============
@@ -2557,14 +2724,14 @@ mod admission_tests {
         let mut context = context();
         context.prefill_inputs = Some(&inputs);
         let (first, a) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, &AtomicUsize::new(0)))
             .unwrap();
         assert_eq!(first.prefill.worker_index, 1); // Warm P wins over the first idle P.
         assert_eq!(first.prefill.new_prefill_tokens, Some(1));
         assert_eq!(first.prefill.credited_prefix_tokens, Some(32));
         assert_eq!(first.prefill.fallback_reason, None);
         let (second, b) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, &AtomicUsize::new(0)))
             .unwrap();
         assert_eq!(second.prefill.worker_index, 1);
         assert_eq!(second.prefill.score, Some(2.0));
@@ -2590,7 +2757,7 @@ mod admission_tests {
                 ..Default::default()
             },
         );
-        let selection = select_pd_pair(&loads, &p, &d, &policy, &policy, &context).unwrap();
+        let selection = select_pd_pair(&loads, &p, &d, &policy, &policy, &context, &AtomicUsize::new(0)).unwrap();
         assert_eq!(selection.prefill.worker_index, 0); // Token backlog outweighs warm residency.
         assert_eq!(selection.prefill.new_prefill_tokens, Some(33));
     }
@@ -2611,11 +2778,11 @@ mod admission_tests {
         context.prefill_inputs = Some(&inputs);
         let manager = Arc::new(PdLoadManager::default());
         let (first, a) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, &AtomicUsize::new(0)))
             .unwrap();
         assert_eq!(first.prefill.worker_index, 1);
         let (second, b) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, &AtomicUsize::new(0)))
             .unwrap();
         assert_eq!(
             second.prefill.worker_index, 0,
@@ -2632,13 +2799,13 @@ mod admission_tests {
         let tokens: Vec<u32> = (0..33).collect();
         let policy = resident_prefix_policy(&p, &tokens);
         let (_, unknown) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context()))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context(), &AtomicUsize::new(0)))
             .unwrap();
         let inputs = token_inputs(&p, &tokens, &policy);
         let mut context = context();
         context.prefill_inputs = Some(&inputs);
         let (selection, known) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, &AtomicUsize::new(0)))
             .unwrap();
         assert_eq!(
             selection.prefill.fallback_reason,
@@ -2682,7 +2849,7 @@ mod admission_tests {
     ) -> (PdSelection, PdAttempt) {
         let policy = KvAwarePolicy::default();
         manager
-            .admit(|loads| select_pd_pair(loads, p, d, &policy, &policy, &context()))
+            .admit(|loads| select_pd_pair(loads, p, d, &policy, &policy, &context(), &AtomicUsize::new(0)))
             .unwrap()
     }
 
@@ -2719,7 +2886,7 @@ mod admission_tests {
         context: &PdRequestContext<'_>,
     ) -> (PdSelection, PdAttempt) {
         manager
-            .admit(|loads| select_pd_pair(loads, p, d, policy, policy, context))
+            .admit(|loads| select_pd_pair(loads, p, d, policy, policy, context, &AtomicUsize::new(0)))
             .unwrap()
     }
 
@@ -2845,7 +3012,7 @@ mod admission_tests {
             .unwrap()
             .active_prefill_tokens = 40;
         let unbound_decode = KvAwarePolicy::default();
-        let next = select_pd_pair(&loads, &p, &d, &policy, &unbound_decode, &ctx).unwrap();
+        let next = select_pd_pair(&loads, &p, &d, &policy, &unbound_decode, &ctx, &AtomicUsize::new(0)).unwrap();
         assert_eq!(next.prefill.worker_index, 0);
         assert_eq!(next.prefill.new_prefill_tokens, Some(33));
         assert_eq!(next.prefill.affinity_outcome, None);
@@ -2980,7 +3147,7 @@ mod admission_tests {
         let d = pool("d", 1);
         let policy = KvAwarePolicy::default();
         assert!(manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &RejectDecode, &context()))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &RejectDecode, &context(), &AtomicUsize::new(0)))
             .is_none());
         assert!(manager.snapshot().is_empty());
     }
@@ -3022,7 +3189,7 @@ mod admission_tests {
         assert_eq!(second.decode.endpoint.dp_rank, Some(1));
         let policy = KvAwarePolicy::default();
         assert!(manager
-            .admit(|loads| select_pd_pair(loads, &p, &pool("d", 1), &policy, &policy, &context()))
+            .admit(|loads| select_pd_pair(loads, &p, &pool("d", 1), &policy, &policy, &context(), &AtomicUsize::new(0)))
             .is_none());
         drop((a, b));
         let (_, attempt) = admit(&manager, &p, &pool("d", 1));
@@ -3091,7 +3258,7 @@ mod admission_tests {
             manager
                 .admit(|loads| {
                     let mut selection =
-                        select_pd_pair(loads, &p, &d, &policy, &policy, &context())?;
+                        select_pd_pair(loads, &p, &d, &policy, &policy, &context(), &AtomicUsize::new(0))?;
                     selection.prefill.new_prefill_tokens = Some(tokens);
                     Some(selection)
                 })
@@ -3152,7 +3319,7 @@ mod admission_tests {
         context.headers = Some(&headers);
         let policy = LegacyPolicy;
         let (second, b) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, &AtomicUsize::new(0)))
             .unwrap();
         assert_ne!(first.prefill.endpoint, second.prefill.endpoint);
         assert_ne!(first.decode.endpoint, second.decode.endpoint);
@@ -3192,6 +3359,7 @@ mod admission_tests {
                             &prefill_policy,
                             &decode_policy,
                             &context(),
+                            &AtomicUsize::new(0),
                         )
                     })
                     .unwrap();
@@ -3210,10 +3378,10 @@ mod admission_tests {
         let rr = RoundRobinPolicy::new();
         let kv = KvAwarePolicy::default();
         let (_, a) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &rr, &kv, &context()))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &rr, &kv, &context(), &AtomicUsize::new(0)))
             .unwrap();
         let (second, b) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &rr, &kv, &context()))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &rr, &kv, &context(), &AtomicUsize::new(0)))
             .unwrap();
         assert_eq!(second.prefill.score, None);
         assert_eq!(second.decode.score, Some(2.0));
@@ -3261,14 +3429,14 @@ mod admission_tests {
             unlabeled("http://p2"),
         ];
         let (selection, attempt) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &ctx("model-b")))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &ctx("model-b"), &AtomicUsize::new(0)))
             .unwrap();
         assert_eq!(selection.prefill.endpoint.http_url, "http://p1");
         drop(attempt);
 
         // Request for model-c: only the unlabeled worker keeps it routable.
         let (selection, attempt) = manager
-            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &ctx("model-c")))
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &ctx("model-c"), &AtomicUsize::new(0)))
             .unwrap();
         assert_eq!(selection.prefill.endpoint.http_url, "http://p2");
         drop(attempt);
@@ -3280,7 +3448,7 @@ mod admission_tests {
         ];
         assert!(manager
             .admit(|loads| {
-                select_pd_pair(loads, &only_labeled, &d, &policy, &policy, &ctx("model-c"))
+                select_pd_pair(loads, &only_labeled, &d, &policy, &policy, &ctx("model-c"), &AtomicUsize::new(0))
             })
             .is_none());
         assert!(manager.snapshot().is_empty());

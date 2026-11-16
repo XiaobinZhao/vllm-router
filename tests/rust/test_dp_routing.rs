@@ -284,6 +284,7 @@ mod dp_e2e_tests {
             profile_timeout_secs: 30,
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            hide_worker_address: false,
             program_scheduling: None,
         }
     }
@@ -336,6 +337,7 @@ mod dp_e2e_tests {
             profile_timeout_secs: 30,
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            hide_worker_address: false,
             program_scheduling: None,
         }
     }

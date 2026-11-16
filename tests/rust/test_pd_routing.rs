@@ -807,6 +807,7 @@ mod test_pd_routing {
                 disable_circuit_breaker: false,
                 kv_aware_session_affinity_ttl_secs: None,
                 health_check: vllm_router_rs::config::HealthCheckConfig::default(),
+                hide_worker_address: false,
                 program_scheduling: None,
                 enable_igw: false,
                 rate_limit_tokens_per_second: None,

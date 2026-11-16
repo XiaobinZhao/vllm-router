@@ -106,6 +106,8 @@ pub struct VllmPDRouter {
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
     grpc_frontend: crate::backend::EngineFrontend,
+    /// Hide worker addresses in response IDs
+    hide_worker_address: bool,
 }
 
 /// Transfer ID prefix used by MoRI-IO to correlate prefill and decode legs.
@@ -744,13 +746,22 @@ impl VllmPDRouter {
         }
     }
 
-    /// Generate vLLM-specific request ID with prefill/decode addressing
-    fn generate_vllm_request_id(prefill_addr: &str, decode_addr: &str) -> String {
+    /// Generate vLLM-specific request ID with prefill/decode addressing.
+    /// When `hide_worker_address` is set, only the opaque UUID is exposed.
+    fn generate_vllm_request_id(
+        prefill_addr: &str,
+        decode_addr: &str,
+        hide_worker_address: bool,
+    ) -> String {
         let uuid = Uuid::new_v4().to_string().replace('-', "");
-        format!(
-            "___prefill_addr_{}___decode_addr_{}_{}",
-            prefill_addr, decode_addr, uuid
-        )
+        if hide_worker_address {
+            format!("___pd_{}", uuid)
+        } else {
+            format!(
+                "___prefill_addr_{}___decode_addr_{}_{}",
+                prefill_addr, decode_addr, uuid
+            )
+        }
     }
 
     /// Preserve rank-pinned registrations, with aggregate-server fallback.
@@ -1695,7 +1706,11 @@ impl VllmPDRouter {
 
         let prefill_zmq_addr = self.get_zmq_address(prefill_worker.as_ref(), ServiceType::Prefill);
         let decode_zmq_addr = self.get_zmq_address(decode_worker.as_ref(), ServiceType::Decode);
-        let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
+        let request_id = Self::generate_vllm_request_id(
+            &prefill_zmq_addr,
+            &decode_zmq_addr,
+            self.hide_worker_address,
+        );
 
         debug!("Generated vLLM request ID: {}", request_id);
         debug!("🔍 vLLM Proxy Comparison:");
@@ -1997,6 +2012,7 @@ impl VllmPDRouter {
         let request_id = Self::generate_vllm_request_id(
             &self.get_zmq_address(prefill_worker.as_ref(), ServiceType::Prefill),
             &self.get_zmq_address(decode_worker.as_ref(), ServiceType::Decode),
+            self.hide_worker_address,
         );
         let transfer_id = self.generate_transfer_id();
         let prefill_params = match self.build_prefill_kv_transfer_params(
@@ -2231,7 +2247,11 @@ impl VllmPDRouter {
         let transfer_id = self.generate_transfer_id();
         let prefill_zmq_addr = self.get_zmq_address(prefill_worker.as_ref(), ServiceType::Prefill);
         let decode_zmq_addr = self.get_zmq_address(decode_worker.as_ref(), ServiceType::Decode);
-        let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
+        let request_id = Self::generate_vllm_request_id(
+            &prefill_zmq_addr,
+            &decode_zmq_addr,
+            self.hide_worker_address,
+        );
 
         let decode_base_url = decode_worker.base_url().to_string();
         let mut prefill_request = Self::prepare_prefill_request(original_request.clone(), path);
@@ -2503,6 +2523,7 @@ impl VllmPDRouter {
                 mooncake_prefill_info: Arc::new(Mutex::new(HashMap::new())),
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend: crate::backend::EngineFrontend::new(),
+                hide_worker_address: ctx.router_config.hide_worker_address,
             })
         } else {
             // Direct URL mode (same as PdRouterBase)
@@ -2623,6 +2644,7 @@ impl VllmPDRouter {
                 mooncake_prefill_info,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
+                hide_worker_address: ctx.router_config.hide_worker_address,
             })
         }
     }
@@ -4638,6 +4660,17 @@ mod tests {
     }
 
     // --- OpenAI-style endpoint tests (chat/completions, completions) ---
+
+    #[test]
+    fn test_generate_vllm_request_id_hides_worker_addresses() {
+        let visible = VllmPDRouter::generate_vllm_request_id("prefill:1", "decode:2", false);
+        assert!(visible.starts_with("___prefill_addr_prefill:1___decode_addr_decode:2_"));
+
+        let hidden = VllmPDRouter::generate_vllm_request_id("prefill:1", "decode:2", true);
+        assert!(hidden.starts_with("___pd_"));
+        assert!(!hidden.contains("prefill:1"));
+        assert!(!hidden.contains("decode:2"));
+    }
 
     #[test]
     fn test_prefill_chat_completion_sets_max_tokens_1() {

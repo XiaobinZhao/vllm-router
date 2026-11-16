@@ -4,11 +4,10 @@ use futures::{StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
     api::Api,
-    runtime::watcher::{watcher, Config},
-    runtime::WatchStreamExt,
+    runtime::watcher::{watcher, Config, Event},
     Client,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 use rustls;
@@ -302,28 +301,36 @@ pub async fn start_service_discovery(
         const MAX_RETRY_DELAY: Duration = Duration::from_secs(300); // 5 minutes max
 
         loop {
-            // Create a watcher with the proper parameters according to the kube-rs API
+            // Create a watcher with the proper parameters according to the kube-rs API.
+            // Do NOT use `.applied_objects()`: it silently drops `Event::Delete`, and
+            // a watch restart does not re-deliver deletions for objects that vanished
+            // while the stream was disconnected.
             let watcher_config = Config::default();
-            let watcher_stream = watcher(pods.clone(), watcher_config).applied_objects();
+            let watcher_stream = watcher(pods.clone(), watcher_config);
 
             // Clone Arcs for the closures
             let config_clone = Arc::clone(&config_arc);
             let tracked_pods_clone = Arc::clone(&tracked_pods);
 
             // Stream firewall: only allow pods that match the selector or are currently tracked
-            let filtered_stream = watcher_stream.filter_map(move |obj_res| {
+            let filtered_stream = watcher_stream.filter_map(move |event_res| {
                 let config_inner = Arc::clone(&config_clone);
                 let tracked_pods_inner = Arc::clone(&tracked_pods_clone);
 
                 async move {
-                    match obj_res {
-                        Ok(pod) => {
-                            let is_allowed = tracked_pods_inner.lock().is_ok_and(|tracked| {
-                                PodInfo::should_allow_event(&pod, &config_inner, &tracked)
-                            });
+                    match event_res {
+                        Ok(event) => {
+                            let is_allowed = match &event {
+                                Event::Apply(pod) | Event::InitApply(pod) | Event::Delete(pod) => {
+                                    tracked_pods_inner.lock().is_ok_and(|tracked| {
+                                        PodInfo::should_allow_event(pod, &config_inner, &tracked)
+                                    })
+                                }
+                                Event::Init | Event::InitDone => true,
+                            };
 
                             if is_allowed {
-                                Some(Ok(pod))
+                                Some(Ok(event))
                             } else {
                                 None
                             }
@@ -338,33 +345,73 @@ pub async fn start_service_discovery(
             let router_clone = Arc::clone(&router);
             let config_clone2 = Arc::clone(&config_arc);
 
+            // Pods observed during the current Init (re-list) cycle. On InitDone,
+            // tracked pods missing from this set are stale and get removed, which
+            // repairs deletions missed while the watch was disconnected.
+            let init_seen = Arc::new(Mutex::new(HashSet::new()));
+            let init_seen_clone = Arc::clone(&init_seen);
+
             match filtered_stream
-                .try_for_each(move |pod| {
+                .try_for_each(move |event| {
                     let tracked_pods_inner = Arc::clone(&tracked_pods_clone2);
                     let router_inner = Arc::clone(&router_clone);
                     let config_inner = Arc::clone(&config_clone2);
+                    let init_seen_inner = Arc::clone(&init_seen_clone);
 
                     async move {
-                        let pod_info = PodInfo::from_pod(&pod, Some(&config_inner));
-
-                        if let Some(pod_info) = pod_info {
-                            let should_include = PodInfo::should_include(&pod, &config_inner);
-                            if pod.metadata.deletion_timestamp.is_some() {
-                                handle_pod_deletion(
-                                    &pod_info,
+                        match event {
+                            Event::Init => {
+                                if let Ok(mut seen) = init_seen_inner.lock() {
+                                    seen.clear();
+                                }
+                                debug!("K8s watcher re-list started; will reconcile stale pods on InitDone");
+                            }
+                            Event::InitApply(pod) => {
+                                if let Some(pod_info) = PodInfo::from_pod(&pod, Some(&config_inner)) {
+                                    if let Ok(mut seen) = init_seen_inner.lock() {
+                                        seen.insert(pod_info.pod_key());
+                                    }
+                                    process_pod(
+                                        &pod,
+                                        &pod_info,
+                                        tracked_pods_inner,
+                                        router_inner,
+                                        port,
+                                        &config_inner,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Event::Apply(pod) => {
+                                if let Some(pod_info) = PodInfo::from_pod(&pod, Some(&config_inner)) {
+                                    process_pod(
+                                        &pod,
+                                        &pod_info,
+                                        tracked_pods_inner,
+                                        router_inner,
+                                        port,
+                                        &config_inner,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Event::Delete(pod) => {
+                                if let Some(pod_info) = PodInfo::from_pod(&pod, Some(&config_inner)) {
+                                    handle_pod_deletion(
+                                        &pod_info,
+                                        tracked_pods_inner,
+                                        router_inner,
+                                        config_inner.pd_mode,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Event::InitDone => {
+                                reconcile_stale_pods(
+                                    &init_seen_inner,
                                     tracked_pods_inner,
                                     router_inner,
                                     config_inner.pd_mode,
-                                )
-                                .await;
-                            } else {
-                                handle_pod_event(
-                                    &pod_info,
-                                    tracked_pods_inner,
-                                    router_inner,
-                                    port,
-                                    config_inner.pd_mode,
-                                    should_include,
                                 )
                                 .await;
                             }
@@ -401,6 +448,86 @@ pub async fn start_service_discovery(
     });
 
     Ok(handle)
+}
+
+async fn process_pod(
+    pod: &Pod,
+    pod_info: &PodInfo,
+    tracked_pods: Arc<Mutex<HashMap<String, TrackedPod>>>,
+    router: Arc<dyn RouterTrait>,
+    port: u16,
+    config: &ServiceDiscoveryConfig,
+) {
+    let should_include = PodInfo::should_include(pod, config);
+    if pod.metadata.deletion_timestamp.is_some() {
+        handle_pod_deletion(pod_info, tracked_pods, router, config.pd_mode).await;
+    } else {
+        handle_pod_event(
+            pod_info,
+            tracked_pods,
+            router,
+            port,
+            config.pd_mode,
+            should_include,
+        )
+        .await;
+    }
+}
+
+/// Remove tracked pods that disappeared while the watch was disconnected.
+///
+/// `InitDone` marks the end of a full re-list. Any tracked pod whose
+/// `namespace/name` key was not observed during that re-list no longer exists
+/// and must be evicted from the router.
+async fn reconcile_stale_pods(
+    seen: &Arc<Mutex<HashSet<String>>>,
+    tracked_pods: Arc<Mutex<HashMap<String, TrackedPod>>>,
+    router: Arc<dyn RouterTrait>,
+    pd_mode: bool,
+) {
+    let seen = match seen.lock() {
+        Ok(seen) => seen.clone(),
+        Err(e) => {
+            error!("Failed to acquire init_seen lock during reconciliation: {}", e);
+            return;
+        }
+    };
+
+    let stale: Vec<(String, TrackedPod)> = {
+        let mut tracked = match tracked_pods.lock() {
+            Ok(tracked) => tracked,
+            Err(e) => {
+                error!(
+                    "Failed to acquire tracked_pods lock during reconciliation: {}",
+                    e
+                );
+                return;
+            }
+        };
+        let stale_keys: Vec<String> = tracked
+            .keys()
+            .filter(|key| !seen.contains(*key))
+            .cloned()
+            .collect();
+        stale_keys
+            .into_iter()
+            .filter_map(|key| tracked.remove(&key).map(|pod| (key, pod)))
+            .collect()
+    };
+
+    for (key, registered) in stale {
+        info!(
+            "Removing stale pod (re-list): {} | type: {:?} | url: {}",
+            key, registered.pod_type, registered.worker_url
+        );
+        remove_worker_from_router(
+            &registered.worker_url,
+            registered.pod_type,
+            &router,
+            pd_mode,
+        )
+        .await;
+    }
 }
 
 async fn handle_pod_event(

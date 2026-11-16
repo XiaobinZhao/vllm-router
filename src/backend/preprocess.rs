@@ -703,7 +703,11 @@ fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Re
             "active tool calling requires vllm-chat output parsing, which the gRPC response adapter does not yet expose; tool history and tool_choice=none are supported"
         ));
     }
-    if request.reasoning_effort.is_some() {
+    if request
+        .other
+        .get("reasoning_effort")
+        .is_some_and(|value| !value.is_null())
+    {
         return Err(anyhow!(
             "reasoning_effort requires vllm-chat output parsing, which the gRPC response adapter does not yet expose"
         ));
@@ -916,14 +920,12 @@ fn spec_tool_choice_to_upstream(choice: Option<&SpecToolChoice>) -> Result<Optio
 }
 
 fn spec_reasoning_effort(request: &ChatCompletionRequest) -> Result<Option<VllmReasoningEffort>> {
-    request
-        .reasoning_effort
-        .as_ref()
-        .map(|effort| {
-            let value = serde_json::to_value(effort)?;
-            serde_json::from_value(value).map_err(Into::into)
-        })
-        .transpose()
+    match request.other.get("reasoning_effort") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|error| anyhow!("invalid reasoning_effort {value}: {error}")),
+    }
 }
 
 fn user_content_text(content: &UserMessageContent) -> Result<String> {

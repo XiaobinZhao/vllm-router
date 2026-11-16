@@ -64,6 +64,8 @@ class RouterArgs:
     vllm_discovery_address: Optional[str] = None
     # KV connector for PD disaggregation (nixl pull-based or mooncake push-based)
     kv_connector: str = "nixl"
+    # Hide worker addresses in response IDs to avoid leaking internal topology
+    hide_worker_address: bool = False
     # Explicit Program-level scheduling switch and optional JSON overrides.
     enable_program_scheduling: bool = False
     program_scheduling_config_json: Optional[str] = None
@@ -454,6 +456,12 @@ class RouterArgs:
             "pull-based KV transfer; 'mooncake' uses Mooncake's push-based protocol "
             "(queries each prefill node's bootstrap server for engine_id per DP rank); "
             "'moriio' uses the MoRI-IO connector (either READ or WRITE modes).",
+        )
+        parser.add_argument(
+            f"--{prefix}hide-worker-address",
+            action="store_true",
+            default=RouterArgs.hide_worker_address,
+            help="Hide worker addresses in PD response request IDs to avoid leaking internal topology.",
         )
         # Prometheus configuration
         parser.add_argument(

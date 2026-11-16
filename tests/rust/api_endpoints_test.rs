@@ -67,6 +67,7 @@ impl TestContext {
             profile_timeout_secs: 30,
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            hide_worker_address: false,
             program_scheduling: None,
         };
 
@@ -483,6 +484,7 @@ mod generation_tests {
     async fn test_program_request_is_tracked_without_changing_response() {
         let config = RouterConfig {
             policy: PolicyConfig::RoundRobin,
+            hide_worker_address: false,
             program_scheduling: Some(ProgramSchedulingConfig::default()),
             ..Default::default()
         };
@@ -541,6 +543,7 @@ mod generation_tests {
                 worker_urls: vec![backend_url],
             },
             policy: PolicyConfig::RoundRobin,
+            hide_worker_address: false,
             program_scheduling: Some(ProgramSchedulingConfig::default()),
             retry: RetryConfig {
                 max_retries: 2,
@@ -1202,6 +1205,7 @@ mod responses_endpoint_tests {
     async fn test_v1_responses_program_request_is_tracked() {
         let config = RouterConfig {
             policy: PolicyConfig::RoundRobin,
+            hide_worker_address: false,
             program_scheduling: Some(ProgramSchedulingConfig::default()),
             ..Default::default()
         };
@@ -1614,6 +1618,7 @@ mod error_tests {
             profile_timeout_secs: 30,
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            hide_worker_address: false,
             program_scheduling: None,
         };
 
@@ -1980,6 +1985,7 @@ mod pd_mode_tests {
             profile_timeout_secs: 30,
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            hide_worker_address: false,
             program_scheduling: None,
         };
 
@@ -2149,6 +2155,7 @@ mod request_id_tests {
             profile_timeout_secs: 30,
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            hide_worker_address: false,
             program_scheduling: None,
         };
 

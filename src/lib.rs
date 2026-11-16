@@ -119,6 +119,8 @@ struct Router {
     otlp_traces_endpoint: Option<String>,
     // KV connector for PD disaggregation ("nixl" or "mooncake")
     kv_connector: String,
+    /// Hide worker addresses in response IDs
+    hide_worker_address: bool,
     // Explicit Program-level scheduling feature switch and optional overrides.
     enable_program_scheduling: bool,
     program_scheduling_config_json: Option<String>,
@@ -294,6 +296,7 @@ impl Router {
                 self.enable_program_scheduling,
                 self.program_scheduling_config_json.as_deref(),
             )?,
+            hide_worker_address: self.hide_worker_address,
         })
     }
 }
@@ -382,6 +385,7 @@ impl Router {
         kv_event_replay_source = vec![],
         kv_event_block_size = 16,
         kv_event_model = None,
+        hide_worker_address = false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -459,6 +463,7 @@ impl Router {
         kv_event_replay_source: Vec<String>,
         kv_event_block_size: u32,
         kv_event_model: Option<String>,
+        hide_worker_address: bool,
     ) -> PyResult<Self> {
         if wasm_middleware_sha256
             .as_deref()
@@ -490,6 +495,7 @@ impl Router {
             kv_event_replay_source,
             kv_event_block_size,
             kv_event_model,
+            hide_worker_address,
             worker_startup_timeout_secs,
             worker_startup_check_interval,
             cache_threshold,

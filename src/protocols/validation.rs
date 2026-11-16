@@ -879,7 +879,6 @@ mod tests {
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     mod chat_tests {
         use super::*;
-        use crate::protocols::spec::ReasoningEffort;
 
         fn create_valid_chat_request() -> ChatCompletionRequest {
             ChatCompletionRequest {
@@ -919,7 +918,6 @@ mod tests {
                 ebnf: None,
                 stop_token_ids: None,
                 echo: None,
-                reasoning_effort: None,
                 include_reasoning: true,
                 no_stop_trim: false,
                 ignore_eos: false,
@@ -1201,51 +1199,26 @@ mod tests {
         }
 
         #[test]
-        fn test_reasoning_effort_field() {
+        fn test_reasoning_effort_passthrough_validation() {
             let mut request = create_valid_chat_request();
-
-            // reasoning_effort is None by default, should be valid
-            assert!(request.reasoning_effort.is_none());
             assert!(request.validate().is_ok());
 
-            // All OpenAI ReasoningEffort values are accepted by the router.
+            // The router forwards reasoning_effort verbatim, including values
+            // that are not part of the OpenAI enum.
             for effort in [
-                ReasoningEffort::None,
-                ReasoningEffort::Minimal,
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-                ReasoningEffort::Xhigh,
-                ReasoningEffort::Max,
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "x-large",
             ] {
-                request.reasoning_effort = Some(effort);
+                request.other.insert(
+                    "reasoning_effort".to_string(),
+                    serde_json::json!(effort),
+                );
                 assert!(
                     request.validate().is_ok(),
-                    "effort {:?} should be valid",
+                    "effort {} should be valid",
                     effort
                 );
-            }
-        }
-
-        #[test]
-        fn test_reasoning_effort_serde_roundtrip_all_values() {
-            // Every OpenAI effort string must deserialize and re-serialize to
-            // the same snake_case token — this is the regression the enum was
-            // widened for (previously unknown variants 400'd at the router).
-            for (s, expected) in [
-                ("none", ReasoningEffort::None),
-                ("minimal", ReasoningEffort::Minimal),
-                ("low", ReasoningEffort::Low),
-                ("medium", ReasoningEffort::Medium),
-                ("high", ReasoningEffort::High),
-                ("xhigh", ReasoningEffort::Xhigh),
-                ("max", ReasoningEffort::Max),
-            ] {
-                let parsed: ReasoningEffort = serde_json::from_str(&format!("\"{}\"", s))
-                    .unwrap_or_else(|e| panic!("{} should deserialize: {}", s, e));
-                assert_eq!(parsed, expected);
-                let reser = serde_json::to_string(&expected).unwrap();
-                assert_eq!(reser, format!("\"{}\"", s));
+                let serialized = serde_json::to_value(&request).unwrap();
+                assert_eq!(serialized["reasoning_effort"], serde_json::json!(effort));
             }
         }
 

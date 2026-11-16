@@ -514,7 +514,6 @@ pub fn prepare_grpc_completion(request: &CompletionRequest) -> Result<PreparedCo
         chat_template_kwargs: None,
         return_hidden_states: false,
         echo: None,
-        reasoning_effort: None,
         structured_outputs: None,
         other,
         ..Default::default()

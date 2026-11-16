@@ -100,6 +100,9 @@ pub struct RouterConfig {
     /// Optional Program-level admission and continuity scheduling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_scheduling: Option<ProgramSchedulingConfig>,
+    /// Hide worker addresses in response IDs to avoid leaking internal topology
+    #[serde(default)]
+    pub hide_worker_address: bool,
 }
 
 fn default_profile_timeout_secs() -> u64 {
@@ -1333,6 +1336,7 @@ impl Default for RouterConfig {
             profile_timeout_secs: default_profile_timeout_secs(),
             epd: None,
             kv_connector: KvConnector::default(),
+            hide_worker_address: false,
             program_scheduling: None,
         }
     }
@@ -2122,6 +2126,7 @@ mod tests {
             profile_timeout_secs: default_profile_timeout_secs(),
             epd: None,
             kv_connector: KvConnector::default(),
+            hide_worker_address: false,
             program_scheduling: None,
         };
 
@@ -2192,6 +2197,7 @@ mod tests {
             profile_timeout_secs: default_profile_timeout_secs(),
             epd: None,
             kv_connector: KvConnector::default(),
+            hide_worker_address: false,
             program_scheduling: None,
         };
 
@@ -2258,6 +2264,7 @@ mod tests {
             profile_timeout_secs: default_profile_timeout_secs(),
             epd: None,
             kv_connector: KvConnector::default(),
+            hide_worker_address: false,
             program_scheduling: None,
         };
 
