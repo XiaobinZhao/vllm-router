@@ -447,7 +447,7 @@ pub struct PdRouterBase {
     // Rotating counter for decode least-load tie-breaking among equally
     // loaded workers. Plain positional min_by_key would pin sequential
     // traffic to the first registered decode pod.
-    pub decode_rr: AtomicUsize,
+    pub decode_rr: Arc<AtomicUsize>,
 }
 
 /// Build the workers backing one server URL, one per engine the server fronts.
@@ -618,7 +618,7 @@ impl PdRouterBase {
                 prefill_policy.as_ref(),
                 decode_policy.as_ref(),
                 context,
-                &self.decode_rr,
+                self.decode_rr.as_ref(),
             )
         });
         if let Some((selection, attempt)) = &admitted {
@@ -1248,7 +1248,7 @@ impl PdRouterBase {
             api_key: ctx.router_config.api_key.clone(),
             circuit_breaker_config: core_cb_config,
             dp_size: fallback_dp_size,
-            decode_rr: AtomicUsize::new(0),
+            decode_rr: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1781,7 +1781,7 @@ mod tests {
             api_key: None,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size: 1,
-            decode_rr: AtomicUsize::new(0),
+            decode_rr: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1803,7 +1803,7 @@ mod tests {
             api_key: None,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size,
-            decode_rr: AtomicUsize::new(0),
+            decode_rr: Arc::new(AtomicUsize::new(0)),
         }
     }
 
