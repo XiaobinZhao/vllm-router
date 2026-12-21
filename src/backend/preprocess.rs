@@ -264,7 +264,10 @@ pub(crate) async fn prepare_http_token_inputs(
     // but leaking its connection is not ordinary: aborting an in-flight probe
     // at a short budget used to leave the backend connection ESTABLISHED
     // forever. Let each probe finish (bounded by http_input_json's per-request
-    // timeout) so its Connection: close socket is drained and closed cleanly.
+    // timeout) so its response body is consumed and its connection is returned
+    // to the pool or closed cleanly. Do not use `Connection: close` here:
+    // every request probes every candidate worker, so forcing a fresh socket
+    // per probe exhausts the ephemeral port range under load.
     let mut inputs: std::collections::HashMap<_, _> = urls
         .iter()
         .map(|url| (url.clone(), Err("preparation_unavailable")))
@@ -339,13 +342,12 @@ async fn http_input_json(
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
 ) -> Result<serde_json::Value, &'static str> {
-    // Prefix preparation probes must never keep a pooled backend connection:
-    // either the body is large and the worker answers early (e.g. 404), or the
-    // probe times out. `Connection: close` makes the worker close the socket
-    // after the response, and every early return below drains the body first.
+    // Probes use the pooled client exactly like ordinary requests so the
+    // connection can be reused. Every early return below drains the response
+    // body first; leaving a body unread on a pooled connection is what leaked
+    // backend sockets in production.
     let mut request = client
         .post(format!("{}{path}", base.trim_end_matches('/')))
-        .header(reqwest::header::CONNECTION, "close")
         .timeout(std::time::Duration::from_secs(5))
         .json(body);
     if let Some(key) = api_key {
