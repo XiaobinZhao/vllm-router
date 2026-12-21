@@ -158,6 +158,44 @@ pub(crate) struct HttpTokenInput {
     pub source: &'static str,
 }
 
+const PREP_UNSUPPORTED_TTL: Duration = Duration::from_secs(600);
+
+/// Per-worker cache of known-unavailable `/render` and `/tokenize` endpoints.
+///
+/// HTTP placement calls prefix preparation for every candidate on every request.
+/// When a worker returns 404/405/501 for these endpoints (e.g. vLLM does not
+/// expose `/v1/chat/completions/render`), repeating a large request-body probe
+/// on every request both wastes bandwidth and exercises the early-response
+/// connection teardown path that leaked sockets in production.
+fn prep_unsupported_capabilities() -> &'static DashMap<String, Instant> {
+    static CAPABILITIES: std::sync::OnceLock<DashMap<String, Instant>> =
+        std::sync::OnceLock::new();
+    CAPABILITIES.get_or_init(DashMap::new)
+}
+
+fn prep_key(base: &str, path: &str) -> String {
+    format!("{}\0{path}", base.trim_end_matches('/'))
+}
+
+fn prep_unsupported(base: &str, path: &str) -> bool {
+    let key = prep_key(base, path);
+    let now = Instant::now();
+    if let Some(expires_at) = prep_unsupported_capabilities().get(&key) {
+        if now < *expires_at {
+            return true;
+        }
+    }
+    prep_unsupported_capabilities().remove(&key);
+    false
+}
+
+fn record_prep_unsupported(base: &str, path: &str) {
+    prep_unsupported_capabilities().insert(
+        prep_key(base, path),
+        Instant::now() + PREP_UNSUPPORTED_TTL,
+    );
+}
+
 /// The router's own token ids for `grpc://` pools, which take token ids and
 /// serve no `/tokenize`. Every backend gets the same ids it will be sent.
 pub(crate) fn router_token_inputs(
@@ -183,7 +221,7 @@ pub(crate) async fn prepare_http_token_inputs(
     route: &str,
     headers: Option<&HeaderMap>,
     api_key: Option<&str>,
-    budget: Duration,
+    _budget: Duration,
 ) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
     use futures_util::{stream, StreamExt};
     urls.sort();
@@ -222,6 +260,11 @@ pub(crate) async fn prepare_http_token_inputs(
         1
     };
     let tokenize_fallback = std::sync::OnceLock::new();
+    // A prefix-preparation probe is an ordinary request for the routing path,
+    // but leaking its connection is not ordinary: aborting an in-flight probe
+    // at a short budget used to leave the backend connection ESTABLISHED
+    // forever. Let each probe finish (bounded by http_input_json's per-request
+    // timeout) so its Connection: close socket is drained and closed cleanly.
     let mut inputs: std::collections::HashMap<_, _> = urls
         .iter()
         .map(|url| (url.clone(), Err("preparation_unavailable")))
@@ -231,39 +274,46 @@ pub(crate) async fn prepare_http_token_inputs(
             let tokenize_fallback = &tokenize_fallback;
             async move {
                 let result = async {
-                    let (prompts, source) =
-                        match http_input_json(client, &url, path, body, headers, api_key).await {
-                            Ok(rendered) => (http_rendered_tokens(&rendered)?, "render"),
-                            Err("render_unavailable") => {
-                                let requests = tokenize_fallback
-                                    .get_or_init(|| http_tokenize_fallback(body, route))
-                                    .as_ref()
-                                    .ok_or("render_unavailable")?;
-                                let mut prompts = Vec::with_capacity(requests.len());
-                                for request in requests {
-                                    let tokenized = http_input_json(
-                                        client,
-                                        &url,
-                                        "/tokenize",
-                                        request,
-                                        headers,
-                                        api_key,
-                                    )
-                                    .await?;
-                                    let ids = dense_token_ids(&tokenized["tokens"])?;
-                                    if tokenized["count"].as_u64() != Some(ids.len() as u64)
-                                        || tokenized["max_model_len"]
-                                            .as_u64()
-                                            .is_some_and(|limit| ids.len() as u64 > limit)
-                                    {
-                                        return Err("invalid_preparation_response");
-                                    }
-                                    prompts.push(ids);
-                                }
-                                (Arc::from(prompts), "tokenize")
+                    let rendered = if prep_unsupported(&url, path) {
+                        Err("render_unavailable")
+                    } else {
+                        http_input_json(client, &url, path, body, headers, api_key).await
+                    };
+                    let (prompts, source) = match rendered {
+                        Ok(rendered) => (http_rendered_tokens(&rendered)?, "render"),
+                        Err("render_unavailable") => {
+                            if prep_unsupported(&url, "/tokenize") {
+                                return Err("render_unavailable");
                             }
-                            Err(reason) => return Err(reason),
-                        };
+                            let requests = tokenize_fallback
+                                .get_or_init(|| http_tokenize_fallback(body, route))
+                                .as_ref()
+                                .ok_or("render_unavailable")?;
+                            let mut prompts = Vec::with_capacity(requests.len());
+                            for request in requests {
+                                let tokenized = http_input_json(
+                                    client,
+                                    &url,
+                                    "/tokenize",
+                                    request,
+                                    headers,
+                                    api_key,
+                                )
+                                .await?;
+                                let ids = dense_token_ids(&tokenized["tokens"])?;
+                                if tokenized["count"].as_u64() != Some(ids.len() as u64)
+                                    || tokenized["max_model_len"]
+                                        .as_u64()
+                                        .is_some_and(|limit| ids.len() as u64 > limit)
+                                {
+                                    return Err("invalid_preparation_response");
+                                }
+                                prompts.push(ids);
+                            }
+                            (Arc::from(prompts), "tokenize")
+                        }
+                        Err(reason) => return Err(reason),
+                    };
                     if prompts.len() != expected_prompts {
                         return Err("invalid_preparation_response");
                     }
@@ -275,8 +325,7 @@ pub(crate) async fn prepare_http_token_inputs(
         })
         .buffer_unordered(8);
     futures_util::pin_mut!(results);
-    let deadline = tokio::time::Instant::now() + budget;
-    while let Ok(Some((url, result))) = tokio::time::timeout_at(deadline, results.next()).await {
+    while let Some((url, result)) = results.next().await {
         inputs.insert(url, result);
     }
     inputs
@@ -290,8 +339,13 @@ async fn http_input_json(
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
 ) -> Result<serde_json::Value, &'static str> {
+    // Prefix preparation probes must never keep a pooled backend connection:
+    // either the body is large and the worker answers early (e.g. 404), or the
+    // probe times out. `Connection: close` makes the worker close the socket
+    // after the response, and every early return below drains the body first.
     let mut request = client
         .post(format!("{}{path}", base.trim_end_matches('/')))
+        .header(reqwest::header::CONNECTION, "close")
         .timeout(std::time::Duration::from_secs(5))
         .json(body);
     if let Some(key) = api_key {
@@ -306,14 +360,20 @@ async fn http_input_json(
     match response.status() {
         reqwest::StatusCode::NOT_FOUND
         | reqwest::StatusCode::METHOD_NOT_ALLOWED
-        | reqwest::StatusCode::NOT_IMPLEMENTED => return Err("render_unavailable"),
-        status if !status.is_success() => return Err("preparation_rejected"),
-        _ => {}
+        | reqwest::StatusCode::NOT_IMPLEMENTED => {
+            record_prep_unsupported(base, path);
+            let _ = response.bytes().await;
+            Err("render_unavailable")
+        }
+        status if !status.is_success() => {
+            let _ = response.bytes().await;
+            Err("preparation_rejected")
+        }
+        _ => response
+            .json()
+            .await
+            .map_err(|_| "invalid_preparation_response"),
     }
-    response
-        .json()
-        .await
-        .map_err(|_| "invalid_preparation_response")
 }
 
 pub(crate) fn http_tokenize_fallback(
@@ -1611,5 +1671,70 @@ mod tests {
             err.to_string().contains("missing a string `text` field"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn unavailable_render_endpoint_is_cached_per_worker() {
+        use super::prepare_http_token_inputs;
+        use axum::http::StatusCode;
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Hits {
+            render: AtomicUsize,
+            tokenize: AtomicUsize,
+        }
+        let hits = Arc::new(Hits {
+            render: AtomicUsize::new(0),
+            tokenize: AtomicUsize::new(0),
+        });
+        let render_hits = hits.clone();
+        let tokenize_hits = hits.clone();
+        let app = Router::new()
+            .route(
+                "/v1/completions/render",
+                post(move || {
+                    let hits = render_hits.clone();
+                    async move {
+                        hits.render.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::NOT_FOUND, "{\"detail\":\"Not Found\"}")
+                    }
+                }),
+            )
+            .route(
+                "/tokenize",
+                post(move || {
+                    let hits = tokenize_hits.clone();
+                    async move {
+                        hits.tokenize.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"tokens": [1, 2, 3], "count": 3, "max_model_len": 4096}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = json!({"model": "m", "prompt": "hi"});
+        for _ in 0..2 {
+            let results = prepare_http_token_inputs(
+                &reqwest::Client::new(),
+                vec![base.clone()],
+                &body,
+                "/v1/completions",
+                None,
+                None,
+                Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(
+                results[&base].as_ref().ok().unwrap().prompts.as_ref(),
+                &[vec![1, 2, 3]]
+            );
+        }
+        assert_eq!(hits.render.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.tokenize.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 }
